@@ -1,0 +1,2 @@
+source C:/Users/user/Desktop/ESP-IDF/i2c_mpu_compas/build/gdbinit/symbols
+source C:/Users/user/Desktop/ESP-IDF/i2c_mpu_compas/build/gdbinit/connect

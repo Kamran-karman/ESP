@@ -1,0 +1,2 @@
+source C:/Users/user/Desktop/ESP-IDF/i2c_mpu_new/build/bootloader/gdbinit/symbols
+source C:/Users/user/Desktop/ESP-IDF/i2c_mpu_new/build/bootloader/gdbinit/connect

@@ -1,0 +1,20 @@
+# Регистрируем компонент с правильной структурой
+idf_component_register(
+    SRCS 
+        "mjd.c"
+    INCLUDE_DIRS 
+        "include"
+    REQUIRES 
+        freertos
+        esp_timer
+        driver
+        esp_system
+        esp_event_loop
+        esp_clk
+        esp_sleep
+        esp_spi_flash
+        cJSON
+        mbedtls
+        nvs_flash
+        soc
+)

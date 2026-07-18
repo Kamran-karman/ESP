@@ -1,0 +1,11 @@
+idf_component_register(SRCS 
+    "driver_mpu9250_interface.c"
+    "mpu9250.c" 
+    INCLUDE_DIRS 
+    "include"
+    REQUIRES 
+    esp_timer
+    nvs_flash
+    driver
+    log
+)

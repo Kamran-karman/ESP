@@ -1,0 +1,47 @@
+# Конфигурация проекта BLE для ESP32-S3
+
+menu "BLE Configuration"
+
+    config DEVICE_NAME
+        string "BLE Device Name"
+        default "ESP32-S3-BLE"
+        help
+            Имя устройства, которое будет отображаться при сканировании BLE.
+
+    config BLE_SERVICE_UUID
+        hex "BLE Service UUID"
+        default 0xABCD
+        help
+            UUID сервиса BLE (16-bit).
+
+    config BLE_CHAR_RX_UUID
+        hex "BLE Characteristic RX UUID"
+        default 0x1234
+        help
+            UUID характеристики для приема данных.
+
+    config BLE_CHAR_TX_UUID
+        hex "BLE Characteristic TX UUID"
+        default 0x1235
+        help
+            UUID характеристики для отправки данных.
+
+    config BLE_CHAR_NOTIFY_UUID
+        hex "BLE Characteristic Notify UUID"
+        default 0x1236
+        help
+            UUID характеристики для уведомлений.
+
+    config BLE_ADVERTISING_INTERVAL_MIN
+        hex "BLE Advertising Interval Min (0.625ms units)"
+        default 0x20
+        help
+            Минимальный интервал рекламы (единицы по 0.625 мс).
+
+    config BLE_ADVERTISING_INTERVAL_MAX
+        hex "BLE Advertising Interval Max (0.625ms units)"
+        default 0x40
+        help
+            Максимальный интервал рекламы (единицы по 0.625 мс).
+
+endmenu

@@ -1,0 +1,441 @@
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "nvs_flash.h"
+#include "driver/gpio.h"
+#include "mpu9250.h"
+#include "driver_mpu9250.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "driver/i2c_master.h"
+
+#define TAG "COMPASS"
+#define PI 3.14159265358979323846
+
+// Конфигурация пинов
+#define I2C_SDA_GPIO      GPIO_NUM_44
+#define I2C_SCL_GPIO      GPIO_NUM_43
+#define CALIBRATION_BUTTON_GPIO GPIO_NUM_0
+#define DEBOUNCE_DELAY_MS 50
+
+static mpu9250_handle_t mpu9250_hdl;
+
+// Структура для калибровочных данных
+typedef struct {
+    float mag_offset[3];
+    float mag_scale[3];
+    uint32_t calibration_time;
+} calibration_data_t;
+
+// Глобальные переменные
+static calibration_data_t cal_data = {
+    .mag_offset = {0, 0, 0},
+    .mag_scale = {1.0, 1.0, 1.0},
+    .calibration_time = 0
+};
+
+static bool calibration_mode = false;
+static QueueHandle_t button_queue = NULL;
+
+// Коэффициенты фильтрации
+static const float MAG_FILTER_ALPHA = 0.3f;
+static const float ACCEL_FILTER_ALPHA = 0.4f;
+static float filtered_mag[3] = {0, 0, 0};
+static float filtered_accel[3] = {0, 0, 0};
+
+/**
+ * @brief Инициализация NVS
+ */
+esp_err_t compass_nvs_init(void) {
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    return ret;
+}
+
+/**
+ * @brief Сохранение калибровочных данных
+ */
+esp_err_t compass_save_calibration(const calibration_data_t *data) {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("compass", NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    
+    err = nvs_set_blob(handle, "calibration", data, sizeof(calibration_data_t));
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+/**
+ * @brief Загрузка калибровочных данных
+ */
+esp_err_t compass_load_calibration(calibration_data_t *data) {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("compass", NVS_READONLY, &handle);
+    if (err != ESP_OK) return err;
+    
+    size_t size = sizeof(calibration_data_t);
+    err = nvs_get_blob(handle, "calibration", data, &size);
+    nvs_close(handle);
+    return err;
+}
+
+/**
+ * @brief Экспоненциальный фильтр
+ */
+void compass_apply_filter(float *filtered, const float *new_val, float alpha, int size) {
+    for (int i = 0; i < size; i++) {
+        filtered[i] = alpha * new_val[i] + (1.0f - alpha) * filtered[i];
+    }
+}
+
+/**
+ * @brief Калибровка данных магнитометра
+ */
+void compass_calibrate_magnetometer(const int16_t raw[3], float calibrated[3]) {
+    calibrated[0] = (raw[0] - cal_data.mag_offset[0]) * cal_data.mag_scale[0];
+    calibrated[1] = (raw[1] - cal_data.mag_offset[1]) * cal_data.mag_scale[1];
+    calibrated[2] = (raw[2] - cal_data.mag_offset[2]) * cal_data.mag_scale[2];
+}
+
+/**
+ * @brief Вычисление углов наклона
+ */
+void compass_calculate_tilt(const float accel[3], float *pitch, float *roll) {
+    *pitch = atan2f(accel[1], sqrtf(accel[0] * accel[0] + accel[2] * accel[2]));
+    *roll = atan2f(-accel[0], sqrtf(accel[1] * accel[1] + accel[2] * accel[2]));
+}
+
+/**
+ * @brief Компенсация наклона для магнитометра
+ */
+void compass_tilt_compensation(const float mag[3], float pitch, float roll, float compensated[3]) {
+    float cos_pitch = cosf(pitch);
+    float sin_pitch = sinf(pitch);
+    float cos_roll = cosf(roll);
+    float sin_roll = sinf(roll);
+    
+    compensated[0] = mag[0] * cos_pitch + mag[2] * sin_pitch;
+    compensated[1] = mag[0] * sin_roll * sin_pitch + mag[1] * cos_roll - mag[2] * sin_roll * cos_pitch;
+    compensated[2] = -mag[0] * cos_roll * sin_pitch + mag[1] * sin_roll + mag[2] * cos_roll * cos_pitch;
+}
+
+/**
+ * @brief Вычисление направления компаса
+ */
+float compass_calculate_heading(const float mag[3], float pitch, float roll) {
+    float mag_x, mag_y;
+    
+    if (fabsf(pitch) > 0.1f || fabsf(roll) > 0.1f) {
+        float compensated[3];
+        compass_tilt_compensation(mag, pitch, roll, compensated);
+        mag_x = compensated[0];
+        mag_y = compensated[1];
+    } else {
+        mag_x = mag[0];
+        mag_y = mag[1];
+    }
+    
+    float heading = atan2f(mag_y, mag_x) * 180.0f / PI;
+    if (heading < 0) heading += 360.0f;
+    
+    return heading;
+}
+
+/**
+ * @brief Получение названия направления
+ */
+const char* compass_get_direction_name(float heading) {
+    if (heading >= 337.5f || heading < 22.5f) return "СЕВЕР";
+    if (heading < 67.5f) return "СЕВЕРО-ВОСТОК";
+    if (heading < 112.5f) return "ВОСТОК";
+    if (heading < 157.5f) return "ЮГО-ВОСТОК";
+    if (heading < 202.5f) return "ЮГ";
+    if (heading < 247.5f) return "ЮГО-ЗАПАД";
+    if (heading < 292.5f) return "ЗАПАД";
+    return "СЕВЕРО-ЗАПАД";
+}
+
+/**
+ * @brief Процедура калибровки магнитометра
+ */
+void compass_calibration_procedure(void) {
+    ESP_LOGI(TAG, "=== НАЧАЛО КАЛИБРАЦИИ ===");
+    ESP_LOGI(TAG, "Вращайте устройство во всех направлениях 30 секунд");
+    
+    int16_t mag_min[3] = {32767, 32767, 32767};
+    int16_t mag_max[3] = {-32768, -32768, -32768};
+    int samples = 0;
+    int64_t start_time = esp_timer_get_time();
+    
+    while ((esp_timer_get_time() - start_time) < 30000000) {
+        uint16_t len = 1;
+        int16_t mag_raw[3];
+        float mag_calibrated[3];
+        
+        if (mpu9250_mag_read(&mpu9250_hdl, (int16_t (*)[3])&mag_raw, 
+                           (float (*)[3])&mag_calibrated, &len) == 0) {
+            for (int i = 0; i < 3; i++) {
+                if (mag_raw[i] < mag_min[i]) mag_min[i] = mag_raw[i];
+                if (mag_raw[i] > mag_max[i]) mag_max[i] = mag_raw[i];
+            }
+            samples++;
+        }
+        
+        vTaskDelay(pdMS_TO_TICKS(100));
+        
+        // Прогресс каждые 5 секунд
+        if (samples % 50 == 0) {
+            int elapsed = (int)((esp_timer_get_time() - start_time) / 1000000);
+            ESP_LOGI(TAG, "Прогресс: %d/%d сек", elapsed, 30);
+        }
+    }
+    
+    // Расчет калибровочных коэффициентов
+    for (int i = 0; i < 3; i++) {
+        cal_data.mag_offset[i] = (mag_max[i] + mag_min[i]) / 2.0f;
+        cal_data.mag_scale[i] = 1.0f / ((mag_max[i] - mag_min[i]) / 2.0f);
+    }
+    
+    // Нормализация масштабных коэффициентов
+    float avg_scale = (cal_data.mag_scale[0] + cal_data.mag_scale[1] + cal_data.mag_scale[2]) / 3.0f;
+    for (int i = 0; i < 3; i++) {
+        cal_data.mag_scale[i] /= avg_scale;
+    }
+    
+    cal_data.calibration_time = (uint32_t)(esp_timer_get_time() / 1000000);
+    
+    // Сохранение калибровки
+    if (compass_save_calibration(&cal_data) == ESP_OK) {
+        ESP_LOGI(TAG, "Калибровка сохранена");
+    } else {
+        ESP_LOGE(TAG, "Ошибка сохранения калибровки");
+    }
+    
+    ESP_LOGI(TAG, "Калибровка завершена. Образцов: %d", samples);
+    ESP_LOGI(TAG, "Смещение: X=%.1f, Y=%.1f, Z=%.1f", 
+             cal_data.mag_offset[0], cal_data.mag_offset[1], cal_data.mag_offset[2]);
+    ESP_LOGI(TAG, "Масштаб: X=%.3f, Y=%.3f, Z=%.3f", 
+             cal_data.mag_scale[0], cal_data.mag_scale[1], cal_data.mag_scale[2]);
+    ESP_LOGI(TAG, "=== КАЛИБРАЦИЯ ЗАВЕРШЕНА ===");
+}
+
+/**
+ * @brief Инициализация MPU9250
+ */
+esp_err_t compass_mpu9250_init(void) {
+    i2c_master_bus_config_t i2c_bus_config = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = I2C_SDA_GPIO,
+        .scl_io_num = I2C_SCL_GPIO,
+        .flags.enable_internal_pullup = true,
+        .glitch_ignore_cnt = 9,
+    };
+    
+    i2c_device_config_t i2c_dev_config = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = 0x68,
+        .scl_speed_hz = 400000,
+    };
+
+    ESP_LOGI(TAG, "Инициализация MPU9250...");
+    esp_err_t ret = mpu9250_init_i2c(&mpu9250_hdl, &i2c_bus_config, &i2c_dev_config);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Ошибка инициализации MPU9250");
+        return ret;
+    }
+
+    // Инициализация магнитометра
+    ESP_LOGI(TAG, "Инициализация магнитометра...");
+    ret = mpu9250_mag_init(&mpu9250_hdl);
+    if (ret != 0) {
+        ESP_LOGE(TAG, "Ошибка инициализации магнитометра");
+        return ESP_FAIL;
+    }
+
+    // Настройка магнитометра
+    ret = mpu9250_mag_set_mode(&mpu9250_hdl, MPU9250_MAGNETOMETER_MODE_CONTINUOUS2);
+    if (ret != 0) {
+        ESP_LOGE(TAG, "Ошибка настройки режима магнитометра");
+        mpu9250_mag_deinit(&mpu9250_hdl);
+        return ESP_FAIL;
+    }
+
+    ret = mpu9250_mag_set_bits(&mpu9250_hdl, MPU9250_MAGNETOMETER_BITS_16);
+    if (ret != 0) {
+        ESP_LOGE(TAG, "Ошибка настройки разрешения магнитометра");
+        mpu9250_mag_deinit(&mpu9250_hdl);
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "MPU9250 инициализирован успешно");
+    return ESP_OK;
+}
+
+/**
+ * @brief Чтение данных компаса
+ */
+esp_err_t compass_read_data(float *heading, const char **direction, float *pitch, float *roll) {
+    uint16_t len = 1;
+    int16_t accel_raw[3], gyro_raw[3], mag_raw[3];
+    float accel[3], gyro[3], mag[3];
+    
+    // Чтение данных с датчика
+    esp_err_t ret = mpu9250_read(&mpu9250_hdl,
+                               (int16_t (*)[3])&accel_raw, (float (*)[3])&accel,
+                               (int16_t (*)[3])&gyro_raw, (float (*)[3])&gyro,
+                               (int16_t (*)[3])&mag_raw, (float (*)[3])&mag,
+                               &len);
+    
+    if (ret != 0) {
+        ESP_LOGE(TAG, "Ошибка чтения MPU9250: %d", ret);
+        return ESP_FAIL;
+    }
+    
+    // Проверка данных магнитометра
+    if (mag_raw[0] == 0 && mag_raw[1] == 0 && mag_raw[2] == 0) {
+        ESP_LOGW(TAG, "Магнитометр вернул нулевые значения");
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    
+    // Фильтрация данных
+    compass_apply_filter(filtered_accel, accel, ACCEL_FILTER_ALPHA, 3);
+    compass_apply_filter(filtered_mag, mag, MAG_FILTER_ALPHA, 3);
+    
+    // Калибровка магнитометра
+    float calibrated_mag[3];
+    compass_calibrate_magnetometer(mag_raw, calibrated_mag);
+    
+    // Вычисление углов наклона
+    compass_calculate_tilt(filtered_accel, pitch, roll);
+    
+    // Вычисление направления
+    *heading = compass_calculate_heading(calibrated_mag, *pitch, *roll);
+    *direction = compass_get_direction_name(*heading);
+    
+    return ESP_OK;
+}
+
+/**
+ * @brief Обработчик прерывания кнопки
+ */
+static void IRAM_ATTR compass_button_isr_handler(void* arg) {
+    int button_state = gpio_get_level(CALIBRATION_BUTTON_GPIO);
+    xQueueSendFromISR(button_queue, &button_state, NULL);
+}
+
+/**
+ * @brief Задача обработки кнопки
+ */
+void compass_button_task(void *pvParameters) {
+    int button_state;
+    
+    while (1) {
+        if (xQueueReceive(button_queue, &button_state, portMAX_DELAY)) {
+            vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_DELAY_MS));
+            int new_state = gpio_get_level(CALIBRATION_BUTTON_GPIO);
+            
+            if (new_state == button_state && button_state == 0) {
+                ESP_LOGI(TAG, "Запуск калибровки по кнопке");
+                calibration_mode = true;
+            }
+        }
+    }
+}
+
+/**
+ * @brief Инициализация кнопки калибровки
+ */
+void compass_button_init(void) {
+    button_queue = xQueueCreate(10, sizeof(int));
+    
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << CALIBRATION_BUTTON_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_NEGEDGE,
+    };
+    gpio_config(&io_conf);
+    
+    gpio_install_isr_service(0);
+    gpio_isr_handler_add(CALIBRATION_BUTTON_GPIO, compass_button_isr_handler, NULL);
+    
+    xTaskCreate(compass_button_task, "button_task", 2048, NULL, 10, NULL);
+}
+
+/**
+ * @brief Основная задача компаса
+ */
+void compass_main_task(void *pvParameters) {
+    ESP_LOGI(TAG, "Задача компаса запущена");
+    
+    // Загрузка калибровочных данных
+    if (compass_load_calibration(&cal_data) == ESP_OK) {
+        ESP_LOGI(TAG, "Калибровочные данные загружены");
+    } else {
+        ESP_LOGW(TAG, "Калибровочные данные не найдены, используются значения по умолчанию");
+    }
+    
+    while (1) {
+        // Проверка режима калибровки
+        if (calibration_mode) {
+            compass_calibration_procedure();
+            calibration_mode = false;
+            continue;
+        }
+        
+        float heading, pitch, roll;
+        const char *direction;
+        
+        esp_err_t ret = compass_read_data(&heading, &direction, &pitch, &roll);
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "➤ Направление: %6.1f° %-15s", heading, direction);
+            ESP_LOGI(TAG, "  Наклон: Тангаж=%5.1f°, Крен=%5.1f°", 
+                    pitch * 180.0f / PI, roll * 180.0f / PI);
+        } else {
+            ESP_LOGE(TAG, "Ошибка чтения данных компаса");
+        }
+        
+        vTaskDelay(pdMS_TO_TICKS(200)); // 5 обновлений в секунду
+    }
+}
+
+/**
+ * @brief Главная функция приложения
+ */
+void app_main(void) {
+    ESP_LOGI(TAG, "=== ЗАПУСК КОМПАСА ESP32-S3 ===");
+    
+    // Инициализация NVS
+    if (compass_nvs_init() != ESP_OK) {
+        ESP_LOGE(TAG, "Ошибка инициализации NVS");
+        return;
+    }
+    
+    // Инициализация кнопки
+    compass_button_init();
+    
+    // Инициализация MPU9250
+    if (compass_mpu9250_init() != ESP_OK) {
+        ESP_LOGE(TAG, "Не удалось инициализировать компас");
+        return;
+    }
+    
+    // Создание основной задачи
+    xTaskCreate(compass_main_task, "compass_main", 8192, NULL, 5, NULL);
+    
+    ESP_LOGI(TAG, "Система готова. Направление устройства:");
+    ESP_LOGI(TAG, "- Держите устройство горизонтально для точных показаний");
+    ESP_LOGI(TAG, "- Для калибровки нажмите кнопку на GPIO %d", CALIBRATION_BUTTON_GPIO);
+    ESP_LOGI(TAG, "=====================================");
+}

@@ -1,0 +1,2 @@
+source C:/Users/user/Desktop/ESP-IDF/ble_connect/build/bootloader/gdbinit/symbols
+source C:/Users/user/Desktop/ESP-IDF/ble_connect/build/bootloader/gdbinit/connect

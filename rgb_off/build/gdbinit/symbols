@@ -1,0 +1,9 @@
+
+
+# Load bootloader symbols
+set confirm off
+    add-symbol-file C:/Users/user/Desktop/ESP-IDF/rgb_off/build/bootloader/bootloader.elf
+set confirm on
+
+# Load application symbols
+file C:/Users/user/Desktop/ESP-IDF/rgb_off/build/app-template.elf

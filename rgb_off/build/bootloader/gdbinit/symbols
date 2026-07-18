@@ -1,0 +1,9 @@
+
+
+# Load bootloader symbols
+set confirm off
+    # Bootloader elf was not found
+set confirm on
+
+# Load application symbols
+file C:/Users/user/Desktop/ESP-IDF/rgb_off/build/bootloader/bootloader.elf
